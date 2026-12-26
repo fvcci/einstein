@@ -1,0 +1,14 @@
+<global_preferences>
+ <run_on_batteries>0</run_on_batteries>
+ <run_if_user_active>0</run_if_user_active>
+ <run_gpu_if_user_active>0</run_gpu_if_user_active>
+ <idle_time_to_run>3</idle_time_to_run>
+ <suspend_cpu_usage>50</suspend_cpu_usage>
+ <max_ncpus_pct>10</max_ncpus_pct>
+ <work_buf_min_days>0.001</work_buf_min_days>
+ <work_buf_additional_days>0</work_buf_additional_days>
+ <start_hour>0</start_hour>
+ <end_hour>0</end_hour>
+ <disk_max_used_gb>5</disk_max_used_gb>
+ <disk_min_free_gb>10</disk_min_free_gb>
+</global_preferences>

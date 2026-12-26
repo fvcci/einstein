@@ -1,0 +1,13 @@
+elevated 1
+sysman domains 1
+ props 0x0 canControl 1 def/min/max (0, 0, 0) limits ('0x0', (1, 190000, 20800), (1, 190000), (0, 0))
+ctlInit 0x0 0x10001
+adapter oc 0x0 supported True
+   power ok True units 4 min 95.0 max 228.0 step 1.0 default 190.0
+   temp ok True units 5 min 60.0 max 90.0 step 1.0 default 90.0
+   current power 0x0 190000.0 temp 90.0
+adapter oc 0x0 supported False
+   power ok False units 0 min 0.0 max 0.0 step 0.0 default 0.0
+   temp ok False units 0 min 0.0 max 0.0 step 0.0 default 0.0
+   current power 0x0 -1.0 temp 0.0
+done

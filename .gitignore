@@ -1,0 +1,13 @@
+# BOINC, Folding@home and Windows files that hold keys, names or addresses
+account_*.xml
+client_state*.xml
+sched_request*.xml
+sched_reply*.xml
+statistics_*.xml
+lookup_account.xml
+gui_rpc_auth.cfg
+client.db*
+*.dpapi
+# Written by the monitor and Python
+*.paused
+__pycache__/

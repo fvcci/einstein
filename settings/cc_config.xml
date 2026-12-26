@@ -1,0 +1,10 @@
+<cc_config>
+ <log_flags><coproc_debug>0</coproc_debug><cpu_sched>1</cpu_sched></log_flags>
+ <options>
+  <ignore_intel_dev>1</ignore_intel_dev>
+  <no_info_fetch>1</no_info_fetch>
+  <suppress_net_info>1</suppress_net_info>
+  <skip_cpu_benchmarks>1</skip_cpu_benchmarks>
+  <report_results_immediately>1</report_results_immediately>
+ </options>
+</cc_config>
