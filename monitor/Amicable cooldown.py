@@ -185,30 +185,34 @@ def suspended():
 
 
 def boinc_may_use_gpu():
-    """BOINC stops GPU work while the PC is in use, or when it is not running."""
+    """Return None when BOINC cannot confirm both CPU and GPU status."""
     # A full stop, such as "computer is in use", shows only under CPU status.
     # GPU status then still says "not suspended".
     try:
         lines = [line.strip() for line in boinc("--get_cc_status").splitlines()]
-        return all(lines[lines.index(name) + 1] == "not suspended"
-                   for name in ("CPU status", "GPU status"))
+        states = [lines[lines.index(name) + 1] for name in ("CPU status", "GPU status")]
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return False
+        return None
+    if any(s != "not suspended" and not s.startswith("suspended: ") for s in states):
+        return None
+    return all(s == "not suspended" for s in states)
 
 
 def match_power_limit(arc):
     current = arc.power_limit()
-    if boinc_may_use_gpu():
+    allowed = boinc_may_use_gpu()
+    if allowed:
         target = BOINC_LIMIT_MW
     elif current == BOINC_LIMIT_MW:
         target = STOCK_LIMIT_MW
     else:
-        return  # Leave any limit set in Intel's software alone.
+        return allowed is not None  # Leave any user-set limit alone.
     if current != target:
         confirmed = arc.power_limit(target)
         if confirmed != target:
             raise OSError(f"Power limit stayed at {confirmed} mW")
         logging.info("Power limit %d W -> %d W", current // 1000, target // 1000)
+    return allowed is not None
 
 
 def action(temps, paused, owned):
@@ -286,6 +290,7 @@ def start(repo, fallback):
     def refresh_fallback():
         try:
             save_fallback(fallback, source)
+            logging.info("Updated Windows fallback")
         except OSError as exc:
             logging.error("Could not update local fallback: %s", exc)
 
@@ -333,9 +338,10 @@ def main(once=False, on_ready=None):
                 logging.info("Sensors recovered")
                 previous_error = None
 
+        power_verified = False
         if arc is not None:
             try:
-                match_power_limit(arc)
+                power_verified = match_power_limit(arc)
                 previous_power_error = None
             except Exception as exc:
                 if previous_power_error != str(exc):
@@ -360,7 +366,7 @@ def main(once=False, on_ready=None):
                                  temps, paused, owned)
                     next_log = now + 300
                 next_check = now + 30
-                if temps is not None and previous_power_error is None and on_ready is not None:
+                if power_verified and on_ready is not None:
                     on_ready()
                     on_ready = None
 

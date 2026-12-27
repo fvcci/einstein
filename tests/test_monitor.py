@@ -213,22 +213,26 @@ class Start(unittest.TestCase):
         self.assertEqual(self.fallback.read_bytes(), self.old)
 
     def test_ready_requires_both_temperatures_and_boinc(self):
-        for reading, status, ready in [
-            (OSError("missing memory sensor"), (False, False), False),
-            ((60, 65), OSError("BOINC unavailable"), False),
-            ((60, 65), (False, False), True),
+        running = "CPU status\nnot suspended\nGPU status\nnot suspended"
+        for reading, power_status, project, ready in [
+            (OSError("missing memory sensor"), running, (False, False), False),
+            ((60, 65), running, OSError("BOINC unavailable"), False),
+            ((60, 65), OSError("No CPU/GPU status"), (False, False), False),
+            ((60, 65), "CPU status\nsuspended: user", (False, False), False),
+            ((60, 65), "CPU status\n?\nGPU status\nnot suspended", (False, False), False),
+            ((60, 65), running, (False, False), True),
         ]:
-            with self.subTest(reading=reading, status=status):
+            with self.subTest(reading=reading, power_status=power_status, project=project):
                 monitor = load()
-                arc = mock.Mock()
-                arc.read.side_effect = [reading]
+                arc = Card(125000)
+                arc.read = mock.Mock(side_effect=[reading])
                 ct = mock.Mock()
                 ct.get_last_error.return_value = 0
                 monitor.update(
                     ct=ct, logging=mock.Mock(), RotatingFileHandler=mock.Mock(),
                     trial_root=lambda: self.fallback.parent,
-                    Arc=mock.Mock(return_value=arc), match_power_limit=mock.Mock(),
-                    reconcile=mock.Mock(side_effect=[status]),
+                    Arc=lambda: arc, boinc=mock.Mock(side_effect=[power_status]),
+                    reconcile=mock.Mock(side_effect=[project]),
                 )
                 on_ready = mock.Mock()
                 monitor["main"](once=True, on_ready=on_ready)

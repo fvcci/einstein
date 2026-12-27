@@ -108,7 +108,7 @@ Set-Location -LiteralPath "$root\data"
 & $cmd --get_cc_status
 ```
 
-Record the current and permanent GPU modes. On this PC both normally say `according to prefs`. If an override is active, wait for it to expire. On a new installation, start BOINC with GPU work suspended before checking the monitor. Use `auto` only after verifying that installation.
+Record the current and permanent GPU modes. On this PC both normally say `according to prefs`. If an override is active, wait for it to expire. On a new installation, start BOINC with GPU work suspended before checking the monitor. For a new install, keep the permanent GPU mode at `never` through the first sign-in. Verify BOINC started and repeat the process, temperature and power checks below before enabling automatic GPU work.
 
 ```powershell
 $xml = Get-Content -Raw -LiteralPath "$repo\monitor\$name task.xml"
@@ -170,7 +170,7 @@ $started
 Get-Content -LiteralPath $log -Tail 8
 ```
 
-Require `Running`, exactly one new process with the expected command line, and a fresh `Core/memory C` line with two numeric temperatures. Check the log for the source used and for sensor, power or BOINC errors. For the new task, expect `Using WSL monitor` and no fallback update error. A line saying `Using local fallback` means the Windows copy is protecting the card. The command line alone cannot distinguish the two. If the repo version is not healthy within two minutes of stopping the old task, roll back.
+Require `Running`, exactly one new process with the expected command line, and a fresh `Core/memory C` line with two numeric temperatures. Check the log for the source used and for sensor, power or BOINC errors. For the new task, expect `Using WSL monitor` followed by `Updated Windows fallback`. A line saying `Using local fallback` means the Windows copy is protecting the card. The command line alone cannot distinguish the two. If the repo version is not healthy within two minutes of stopping the old task, roll back.
 
 ### Roll back
 
@@ -188,11 +188,11 @@ Repeat the checks with the original Windows script path. If neither monitor work
 
 ### Resume after either successful start
 
-For the recorded automatic mode, run `& $cmd --set_gpu_mode auto 0`. For a different mode, restore that mode instead. Confirm with `& $cmd --get_cc_status`. Check the power limit in Intel Graphics Software, or run `& "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe" -I -S -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['Arc']().power_limit())" $fallback` to read it in milliwatts. Expect 125 W when both CPU and GPU work are allowed, or 190 W when suspended after running at 125 W. Confirm the log continues to update about every five minutes.
+For an existing installation that used automatic mode, run `& $cmd --set_gpu_mode auto 0`. For a different mode, restore that mode instead. Confirm with `& $cmd --get_cc_status`. Check the power limit in Intel Graphics Software, or run `& "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe" -I -S -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['Arc']().power_limit())" $fallback` to read it in milliwatts. Expect 125 W when both CPU and GPU work are allowed, or 190 W when suspended after running at 125 W. Confirm the log continues to update about every five minutes.
 
 ### Update the monitor or settings
 
-The next restart loads the reviewed script. For later updates, use the same GPU pause, stop and check steps. Keep the last working script available for rollback.
+The next restart loads the reviewed script. Before updating, record the working commit with `git rev-parse HEAD`. Save the working Windows fallback beside it with a dated backup name in `EinsteinTrial`. Use the same GPU pause, stop and check steps. If an update fails, stop the task and restore the previous script in a clean checkout with `git restore --source=<working-commit> -- "monitor/Amicable cooldown.py"` from WSL. Restore the saved Windows fallback too. Restoring task XML alone still loads the changed script. Restart the task and repeat the checks before resuming GPU work.
 
 Keep both settings files on Windows. BOINC 8.2.11 [uses defaults when it cannot open the client configuration](https://github.com/BOINC/boinc/blob/5511380b8980935c25c3ea41df3980445419e59e/client/log_flags.cpp#L590-L600) and [skips an unreadable preferences override](https://github.com/BOINC/boinc/blob/5511380b8980935c25c3ea41df3980445419e59e/client/cs_prefs.cpp#L668-L683). Without a base preferences file, [defaults permit CPU work during user activity and pause GPU work](https://github.com/BOINC/boinc/blob/5511380b8980935c25c3ea41df3980445419e59e/lib/prefs.cpp#L247-L254). A link would make those settings depend on WSL at startup.
 
