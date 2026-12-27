@@ -271,6 +271,9 @@ def start(repo, fallback):
     try:
         threading.Thread(target=read_repo, daemon=True).start()
         source = result.result(timeout=REPO_TIMEOUT)
+        # A partial save can still define main but omit the Windows entry point.
+        if not source.rstrip().endswith(b"\n# End of monitor"):
+            raise ValueError("Incomplete monitor script")
         # Execute the trusted snapshot without running its command-line entry
         # point or letting traceback formatting reopen the network path.
         namespace = {"__name__": "amicable_cooldown", "__file__": str(repo)}
@@ -387,3 +390,5 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--repo":
         sys.exit(start(Path(sys.argv[2]), Path(__file__)))
     sys.exit(main())
+
+# End of monitor

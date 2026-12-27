@@ -83,6 +83,9 @@ class Start(unittest.TestCase):
         b"def main(once=False, on_ready=None):\r\n"
         b"    probe.run(once, on_ready)\r\n"
         b"    probe.poll()\r\n"
+        b'if __name__ == "__main__":\r\n'
+        b'    main()\r\n'
+        b"# End of monitor\r\n"
     )
 
     def setUp(self):
@@ -196,8 +199,15 @@ class Start(unittest.TestCase):
         self.assertEqual(self.fallback.read_bytes(), self.old)
         self.assertCountEqual(self.repo.parent.iterdir(), [self.repo, self.fallback])
 
+    def test_truncated_before_entry_point_keeps_previous_monitor(self):
+        self.repo.write_bytes(self.source.split(b"if __name__")[0])
+        self.start()
+        self.local.assert_called_once()
+        self.probe.loaded.assert_not_called()
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+
     def test_bad_repo_syntax_runs_local(self):
-        self.repo.write_bytes(b"def main(")
+        self.repo.write_bytes(b"def main(\n# End of monitor\n")
         self.start()
         self.local.assert_called_once()
         self.assertEqual(self.fallback.read_bytes(), self.old)
