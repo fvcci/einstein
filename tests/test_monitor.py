@@ -2,22 +2,74 @@
 
 Run from the repo root: python3 -I tests/test_monitor.py
 """
-import logging
+import os
 from pathlib import Path
 import runpy
-import shutil
 import subprocess
-import tempfile
 import types
 import unittest
+from unittest import mock
+import xml.etree.ElementTree as ET
 
 MONITOR = Path(__file__).resolve().parents[1] / "monitor" / "Amicable cooldown.py"
+LOCAL = Path(MONITOR.anchor) / "Offline test"
+TRIAL = LOCAL / "EinsteinTrial"
 RUNS, IN_USE = "not suspended", "suspended: computer is in use"
 
 
-def load(path=MONITOR):
+def load():
     # Functions read these globals, so replacing an entry replaces the call.
-    return runpy.run_path(str(path))["main"].__globals__
+    return runpy.run_path(str(MONITOR))["main"].__globals__
+
+
+class Paths(unittest.TestCase):
+    def test_offline_import_without_localappdata(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LOCALAPPDATA", None)
+            monitor = load()
+            with self.assertRaises(KeyError):
+                monitor["trial_root"]()
+            os.environ["LOCALAPPDATA"] = ""
+            with self.assertRaises(ValueError):
+                monitor["trial_root"]()
+
+    @mock.patch.dict(os.environ, LOCALAPPDATA=str(LOCAL))
+    def test_boinc_paths(self):
+        monitor = load()
+        process = monitor["subprocess"] = mock.Mock(CREATE_NO_WINDOW=0)
+        monitor["boinc"]("--get_cc_status")
+        call = process.run.call_args
+        self.assertEqual(call.args[0], [TRIAL / "bin" / "boinccmd.exe", "--get_cc_status"])
+        self.assertEqual(call.kwargs["cwd"], TRIAL / "data")
+
+    @mock.patch.dict(os.environ, LOCALAPPDATA=str(LOCAL))
+    def test_pause_marker(self):
+        monitor = load()
+        monitor["boinc"] = mock.Mock()
+        monitor["suspended"] = mock.Mock(side_effect=[False, True, True, False])
+        marker = TRIAL / "Amicable cooldown.paused"
+        with (mock.patch.object(Path, "exists", side_effect=[False, True]),
+              mock.patch.object(Path, "touch", autospec=True) as touch,
+              mock.patch.object(Path, "unlink", autospec=True) as unlink):
+            monitor["reconcile"]((85, 60))
+            touch.assert_called_once_with(marker)
+            monitor["reconcile"]((60, 60))
+            unlink.assert_called_once_with(marker, missing_ok=True)
+
+    def test_task_retries_at_sign_in_without_starting_duplicates(self):
+        task = ET.parse(MONITOR.with_name("Amicable cooldown task.xml"))
+        trigger = task.find("{*}Triggers/{*}LogonTrigger/{*}Repetition")
+        self.assertEqual(trigger.findtext("{*}Interval"), "PT1M")
+        self.assertIsNone(trigger.find("{*}Duration"))
+        self.assertEqual(task.findtext("{*}Settings/{*}MultipleInstancesPolicy"), "IgnoreNew")
+
+    def test_task_paths(self):
+        task = ET.parse(MONITOR.with_name("Amicable cooldown task.xml"))
+        action = task.find("{*}Actions/{*}Exec")
+        self.assertEqual(action.findtext("{*}Arguments"),
+                         r'-I -S -B "__WSL_REPO_UNC__\monitor\Amicable cooldown.py"')
+        self.assertEqual(action.findtext("{*}WorkingDirectory"),
+                         r"__LOCALAPPDATA__\EinsteinTrial")
 
 
 class Card:
@@ -76,9 +128,9 @@ class Pausing(unittest.TestCase):
         self.assertIsNone(action((50, 50), True, False))  # paused by a person
 
     def test_stuck_memory_reading_is_refreshed(self):
-        with tempfile.TemporaryDirectory() as folder:
-            # The monitor logs beside itself, so run a copy.
-            monitor = load(shutil.copy(MONITOR, Path(folder) / "cooldown.py"))
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(LOCAL)):
+            monitor = load()
+            monitor.update(logging=mock.Mock(), RotatingFileHandler=mock.Mock())
             clock, calls, fixed = [0.0], [], []
 
             def temps():
@@ -108,12 +160,10 @@ class Pausing(unittest.TestCase):
                     WinDLL=lambda *a, **k: types.SimpleNamespace(CreateMutexW=create),
                     get_last_error=lambda: 0),
                 time=types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
-            try:
-                with self.assertRaises(Done):
-                    monitor["main"]()
-            finally:
-                logging.shutdown()
-                logging.getLogger().handlers.clear()
+            with self.assertRaises(Done):
+                monitor["main"]()
+            handler = monitor["RotatingFileHandler"]
+            self.assertEqual(handler.call_args.args[0], TRIAL / "Amicable cooldown.log")
         # First at 6 minutes, then every 5 minutes until the reading drops.
         self.assertEqual(calls, [360, 660, 960])
 

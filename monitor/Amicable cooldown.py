@@ -12,10 +12,7 @@ import subprocess
 import sys
 import time
 
-HERE = Path(__file__).resolve()
-ROOT = HERE.parent
 PROJECT = "https://sech.me/boinc/Amicable/"
-OWNED = HERE.with_suffix(".paused")
 POLL_SECONDS = 5
 STOP_C = 85
 RESTART_C = 75
@@ -155,10 +152,18 @@ def refresh_memory_reading(rounds=4, size=32 * 1024 * 1024):
         cl.clReleaseContext(context)
 
 
+def trial_root():
+    local = Path(os.environ["LOCALAPPDATA"])
+    if not local.is_absolute():
+        raise ValueError("LOCALAPPDATA must be an absolute path")
+    return local / "EinsteinTrial"
+
+
 def boinc(*args):
+    root = trial_root()
     return subprocess.run(
-        [ROOT / "bin" / "boinccmd.exe", *args],
-        cwd=ROOT / "data", creationflags=subprocess.CREATE_NO_WINDOW,
+        [root / "bin" / "boinccmd.exe", *args],
+        cwd=root / "data", creationflags=subprocess.CREATE_NO_WINDOW,
         capture_output=True, timeout=5, check=True,
     ).stdout.decode("utf-8", errors="replace")
 
@@ -211,18 +216,19 @@ def action(temps, paused, owned):
 
 def reconcile(temps):
     paused = suspended()
-    owned = OWNED.exists()
+    marker = trial_root() / "Amicable cooldown.paused"
+    owned = marker.exists()
     if owned and not paused:
-        OWNED.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
         owned = False
     operation = action(temps, paused, owned)
     if operation:
         boinc("--project", PROJECT, operation)
         owned = operation == "suspend"
         if owned:
-            OWNED.touch()
+            marker.touch()
         else:
-            OWNED.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
         paused = suspended()
         if paused != owned:
             raise RuntimeError(f"Amicable did not confirm {operation}")
@@ -242,8 +248,9 @@ def main(once=False):
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(message)s",
-        handlers=[RotatingFileHandler(HERE.with_suffix(".log"), maxBytes=262144,
-                                      backupCount=1, encoding="utf-8")],
+        handlers=[RotatingFileHandler(
+            trial_root() / "Amicable cooldown.log", maxBytes=262144,
+            backupCount=1, encoding="utf-8")],
     )
     arc = None
     paused = owned = False
