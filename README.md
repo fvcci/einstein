@@ -1,6 +1,6 @@
-# Volunteer computing
+# Einstein
 
-Windows Python can run the temperature monitor directly from this WSL checkout. The [scheduled task](<monitor/Amicable cooldown task.xml>) supplies the script path. Changing the repo alone does not change an installed task. Keep BOINC, its settings, account keys, job data, the monitor log and the pause marker in `%LOCALAPPDATA%\EinsteinTrial` on Windows.
+Windows Python loads the temperature monitor from the Einstein checkout in WSL. The [scheduled task](<monitor/Amicable cooldown task.xml>) supplies the script path. Changing the repo alone does not change an installed task. Keep BOINC, its settings, account keys, job data, the monitor log and the pause marker in `%LOCALAPPDATA%\EinsteinTrial` on Windows.
 
 The PC has an Intel Arc A750 graphics card and runs three projects.
 
@@ -58,7 +58,7 @@ These steps have not been tested on a clean PC. Use a trusted checkout. The sche
 1. Install Python 3.13 for your account in its default folder, `%LOCALAPPDATA%\Programs\Python\Python313`. The monitor needs no packages.
 2. Create `%LOCALAPPDATA%\EinsteinTrial` with `bin` and `data` folders. Put the BOINC 8.2.11 program files in `bin`.
 3. Copy both files from `settings` into `data` as regular files. Keep the monitor in WSL. In the repo root, run `wslpath -w "$PWD"` to get its Windows path.
-4. Create a BOINC shortcut outside Startup and open it. Leave GPU work suspended while you install and verify the monitor. Before attaching projects, run `..\bin\boinccmd.exe --set_gpu_mode never` from the `data` folder. Confirm GPU suspension with `..\bin\boinccmd.exe --get_cc_status`.
+4. Create a BOINC shortcut in the Startup folder (`shell:startup`) and open it. Leave GPU work suspended while you install and verify the monitor. Before attaching projects, run `..\bin\boinccmd.exe --set_gpu_mode never` from the `data` folder. Confirm GPU suspension with `..\bin\boinccmd.exe --get_cc_status`.
    - Target: `%LOCALAPPDATA%\EinsteinTrial\bin\boinc.exe --detach_console --redirectio --dir "%LOCALAPPDATA%\EinsteinTrial\data"`
    - Start in: `%LOCALAPPDATA%\EinsteinTrial\data`
 5. Set the website preferences above. Then attach each project in PowerShell with your own account key from its website. `Read-Host` keeps the key out of the command history. BOINC stores it in `data\account_*.xml`, so never copy that file here.
@@ -84,41 +84,33 @@ These steps have not been tested on a clean PC. Use a trusted checkout. The sche
 
 ## Run the monitor from WSL
 
-The monitor pauses Amicable Numbers at 85°C. It cannot do that while it is down. Restarts failed on December 22 and 24. Keep BOINC GPU work suspended throughout the switch and rollback.
+The Windows task starts `Amicable cooldown fallback.py` from `EinsteinTrial`. That file is the monitor itself. It gives [Ubuntu](https://github.com/microsoft/WSL/blob/e7ef9a88db1e5e5745ed93bdce3eb9d8ee5f8aee/doc/docs/technical-documentation/plan9.md#L13-L17) 10 seconds to return the repo script. If the read fails or stalls, the local monitor runs until the next restart. After the repo version reads both temperatures and checks power and BOINC, it saves the bytes it ran to a temporary file and replaces the fallback. A failed save leaves the previous file intact.
 
-Opening [the WSL path requests an Ubuntu start](https://github.com/microsoft/WSL/blob/0629695b0169b6148a5c7213688db8305aadbc83/doc/docs/technical-documentation/plan9.md#L13-L17). The task starts at sign-in and [tries again every minute](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-repetitiontype-complextype) if no instance is running. The retry does not depend on Task Scheduler treating a missing script as a failure. It cannot fix a hung process, a wrong path or a permanent WSL outage. A successful launch in an open WSL session does not prove that an elevated task can open the path at sign-in.
+The [sign-in trigger repeats every minute](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-repetitiontype-complextype). Windows skips duplicate starts. It cannot detect a hung process. Check the log after a restart and the next real sign-in. Cold sign-in with an elevated task has not been tested.
 
-### Before switching
+### Prepare the switch
 
-1. From the trusted checkout in WSL, run `python3 -I tests/test_monitor.py` and `wslpath -w "$PWD"`. Use the resulting `\\wsl.localhost\...` path below. The task runs that checkout with administrator rights. Keep unreviewed edits in a separate worktree. After a checkout rename, register the task again with the new path.
-2. Open Windows PowerShell as administrator under the same account. Run these blocks in one session. Stop on any error.
+Run `python3 -I tests/test_monitor.py` and `wslpath -w "$PWD"` in the trusted WSL checkout of `einstein`. The task runs code from that path as administrator. Keep other branches in separate worktrees. After a folder rename, register the task again with the new path.
+
+Use administrator PowerShell under the same Windows account. Run these blocks in one session. Stop on any error. Have the rollback commands ready before stopping the monitor. It cannot pause Amicable at 85°C while it is down.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $repo = Read-Host 'Windows path to the WSL repo root'
 $name = 'Amicable cooldown'
 $root = "$env:LOCALAPPDATA\EinsteinTrial"
+$cmd = "$root\bin\boinccmd.exe"
 $log = "$root\$name.log"
 $script = "$repo\monitor\$name.py"
+$fallback = "$root\$name fallback.py"
 $backup = "$root\$name-$(Get-Date -Format yyyyMMdd-HHmmss).xml"
 Set-Location -LiteralPath "$root\data"
-$cmd = "$root\bin\boinccmd.exe"
 & $cmd --get_cc_status
 ```
 
-Record the current and permanent GPU modes. The restore command below assumes both are `according to prefs`. If a temporary override is active, wait until it expires. If the permanent mode differs, restore that mode instead.
+Record the current and permanent GPU modes. On this PC both normally say `according to prefs`. If an override is active, wait for it to expire. On a new installation, start BOINC with GPU work suspended before checking the monitor. Use `auto` only after verifying that installation.
 
 ```powershell
-& $cmd --set_gpu_mode never
-if ($LASTEXITCODE) { throw 'Cannot suspend GPU work' }
-& $cmd --get_cc_status
-& $cmd --get_tasks
-```
-
-Confirm the GPU is suspended indefinitely and no GPU task is executing. If the status is unclear, leave the old monitor running. Keep the live script and its `.paused` marker intact. On an existing installation, back up the current task before stopping it.
-
-```powershell
-if (!(Test-Path -LiteralPath $script -PathType Leaf)) { throw 'Monitor missing' }
 $xml = Get-Content -Raw -LiteralPath "$repo\monitor\$name task.xml"
 $xml = $xml.Replace('__USER_ID__', [Security.SecurityElement]::Escape([Security.Principal.WindowsIdentity]::GetCurrent().Name))
 $xml = $xml.Replace('__LOCALAPPDATA__', [Security.SecurityElement]::Escape($env:LOCALAPPDATA))
@@ -129,55 +121,78 @@ if ($old) {
     Set-Content -LiteralPath $backup -Value $saved -Encoding Unicode
     if ((Get-Content -Raw -LiteralPath $backup).Trim() -ne $saved.Trim()) { throw 'Bad backup' }
     $backup
+}
+if (!(Test-Path -LiteralPath $fallback)) {
+    [IO.File]::Copy($script, $fallback)
+    if ((Get-FileHash -LiteralPath $script).Hash -ne (Get-FileHash -LiteralPath $fallback).Hash) {
+        throw 'Check the fallback before continuing'
+    }
+}
+```
+
+Keep the original Windows script and pause marker intact. For an existing fallback, verify that it is a trusted version that supports `--repo`. The following commands pause GPU work for ten minutes. The pause expires automatically. If recovery takes longer, renew it before it expires.
+
+```powershell
+function Get-CooldownProcess {
+    Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
+        Where-Object { $_.CommandLine -like '*Amicable cooldown*.py*' }
+}
+function Stop-CooldownTask {
     Disable-ScheduledTask -TaskName $name
     Stop-ScheduledTask -TaskName $name
     Start-Sleep 5
-    if (Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
-        Where-Object { $_.CommandLine -like '*Amicable cooldown.py*' }) { throw 'Monitor still running' }
+    if (Get-CooldownProcess) { throw 'Monitor still running' }
 }
-Register-ScheduledTask -TaskName $name -Xml $xml -Force
+& $cmd --set_gpu_mode never 600
+if ($LASTEXITCODE) { throw 'Cannot suspend GPU work' }
+& $cmd --get_cc_status
+& $cmd --get_tasks
+```
+
+Confirm the GPU is suspended and no GPU job is executing. If unsure, leave the old monitor running.
+
+### Switch and check
+
+```powershell
 $started = Get-Date
+if ($old) { Stop-CooldownTask }
+Register-ScheduledTask -TaskName $name -Xml $xml -Force
 Start-ScheduledTask -TaskName $name
 ```
 
-### Verify the restart
-
-After 15 seconds, check the task, process and log together.
+Run this check after every start, including rollback. Restarts failed on December 22 and 24.
 
 ```powershell
-Start-Sleep 15
+Start-Sleep 20
 (Get-ScheduledTask -TaskName $name).State
-Get-ScheduledTaskInfo -TaskName $name | Select-Object LastRunTime, LastTaskResult
-Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
-    Where-Object { $_.CommandLine -like '*Amicable cooldown.py*' } |
-    Select-Object CreationDate, CommandLine
+Get-CooldownProcess | Select-Object CreationDate, CommandLine
 $started
-Get-Content -LiteralPath $log -Tail 6
+Get-Content -LiteralPath $log -Tail 8
 ```
 
-Require `Running`, one new process with the intended script path, and a fresh `Core/memory C` line after the start with two numeric temperatures. Reject sensor, power or BOINC errors. If the task returned to `Ready`, check the path and try starting it once more. If any check fails, leave GPU work suspended and roll back.
-
-Keep GPU work suspended through the first real sign-in test. Repeat the checks using that sign-in time. The BOINC Startup shortcut runs independently. Do not enable unattended GPU work if the monitor can be unavailable at startup. Once verified, restore the recorded mode with `& $cmd --set_gpu_mode auto` and confirm it with `& $cmd --get_cc_status`. Check for a new temperature line within five minutes.
+Require `Running`, exactly one new process with the expected command line, and a fresh `Core/memory C` line with two numeric temperatures. Check the log for the source used and for sensor, power or BOINC errors. For the new task, expect `Using WSL monitor` and no fallback update error. A line saying `Using local fallback` means the Windows copy is protecting the card. The command line alone cannot distinguish the two. If the repo version is not healthy within two minutes of stopping the old task, roll back.
 
 ### Roll back
 
-With GPU work still suspended, use the saved XML from before the switch. If PowerShell has closed, rerun the first block, set `$backup` to the saved file and confirm GPU suspension again. Skip the two task stop commands if registration failed and the task no longer exists.
+Confirm the GPU is still suspended. Use the saved task XML. If registration failed and the task is absent, skip the stop command.
 
 ```powershell
 $original = Get-Content -Raw -LiteralPath $backup
-Disable-ScheduledTask -TaskName $name
-Stop-ScheduledTask -TaskName $name
-Start-Sleep 5
+Stop-CooldownTask
 Register-ScheduledTask -TaskName $name -Xml $original -Force
 $started = Get-Date
 Start-ScheduledTask -TaskName $name
 ```
 
-Repeat the restart checks with the original Windows path before restoring GPU work. Without a working backup, keep the GPU suspended.
+Repeat the checks with the original Windows script path. If neither monitor works, keep GPU work suspended and investigate before the pause expires. On a fresh installation with no previous task, keep the permanent GPU mode set to `never` until the monitor passes the checks.
+
+### Resume after either successful start
+
+For the recorded automatic mode, run `& $cmd --set_gpu_mode auto 0`. For a different mode, restore that mode instead. Confirm with `& $cmd --get_cc_status`. Check the power limit in Intel Graphics Software, or run `& "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe" -I -S -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['Arc']().power_limit())" $fallback` to read it in milliwatts. Expect 125 W when both CPU and GPU work are allowed, or 190 W when suspended after running at 125 W. Confirm the log continues to update about every five minutes.
 
 ### Update the monitor or settings
 
-The running process loads the script at startup. To pick up a reviewed change, suspend GPU work, restart the task and verify it as above. Keep the last working version available for rollback.
+The next restart loads the reviewed script. For later updates, use the same GPU pause, stop and check steps. Keep the last working script available for rollback.
 
 Keep both settings files on Windows. BOINC 8.2.11 [uses defaults when it cannot open the client configuration](https://github.com/BOINC/boinc/blob/5511380b8980935c25c3ea41df3980445419e59e/client/log_flags.cpp#L590-L600) and [skips an unreadable preferences override](https://github.com/BOINC/boinc/blob/5511380b8980935c25c3ea41df3980445419e59e/client/cs_prefs.cpp#L668-L683). Without a base preferences file, [defaults permit CPU work during user activity and pause GPU work](https://github.com/BOINC/boinc/blob/5511380b8980935c25c3ea41df3980445419e59e/lib/prefs.cpp#L247-L254). A link would make those settings depend on WSL at startup.
 

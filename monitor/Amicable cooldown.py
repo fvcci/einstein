@@ -1,7 +1,9 @@
 """Temperature guard and BOINC power limit for the Intel Arc A750."""
 
+from concurrent.futures import Future
 import ctypes as ct
 from ctypes import byref, c_uint32, c_void_p
+import inspect
 from logging.handlers import RotatingFileHandler
 import logging
 import math
@@ -10,9 +12,12 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 PROJECT = "https://sech.me/boinc/Amicable/"
+REPO_TIMEOUT = 10
 POLL_SECONDS = 5
 STOP_C = 85
 RESTART_C = 75
@@ -236,7 +241,55 @@ def reconcile(temps):
     return paused, owned
 
 
-def main(once=False):
+def save_fallback(path, source):
+    """Keep the previous local monitor until the new copy is durable."""
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            temp = Path(file.name)
+            if file.write(source) != len(source):
+                raise OSError("Incomplete fallback write")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+        temp = None
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def start(repo, fallback):
+    # Only the caller can activate the WSL copy. A late read has no effect.
+    result = Future()
+
+    def read_repo():
+        try:
+            result.set_result(repo.read_bytes())
+        except Exception as exc:
+            result.set_exception(exc)
+
+    try:
+        threading.Thread(target=read_repo, daemon=True).start()
+        source = result.result(timeout=REPO_TIMEOUT)
+        # Execute the trusted snapshot without running its command-line entry
+        # point or letting traceback formatting reopen the network path.
+        namespace = {"__name__": "amicable_cooldown", "__file__": str(repo)}
+        exec(compile(source, "<WSL monitor>", "exec"), namespace)
+        run = namespace["main"]
+        inspect.signature(run).bind(on_ready=None)
+    except (Exception, SystemExit):
+        return main()
+
+    def refresh_fallback():
+        try:
+            save_fallback(fallback, source)
+        except OSError as exc:
+            logging.error("Could not update local fallback: %s", exc)
+
+    return run(on_ready=refresh_fallback)
+
+
+def main(once=False, on_ready=None):
     # Do not race an already running scheduled instance.
     kernel = ct.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = c_void_p
@@ -252,6 +305,10 @@ def main(once=False):
             trial_root() / "Amicable cooldown.log", maxBytes=262144,
             backupCount=1, encoding="utf-8")],
     )
+    if on_ready is not None:
+        logging.info("Using WSL monitor")
+    elif "--repo" in sys.argv:
+        logging.info("Using local fallback")
     arc = None
     paused = owned = False
     previous_error = previous_power_error = None
@@ -300,6 +357,9 @@ def main(once=False):
                                  temps, paused, owned)
                     next_log = now + 300
                 next_check = now + 30
+                if temps is not None and previous_power_error is None and on_ready is not None:
+                    on_ready()
+                    on_ready = None
 
         # Refresh a memory reading that stays hot after the core has cooled.
         if not owned:
@@ -322,4 +382,8 @@ def main(once=False):
 
 
 if __name__ == "__main__":
-    sys.exit(main("--once" in sys.argv))
+    if "--once" in sys.argv:
+        sys.exit(main(once=True))
+    if len(sys.argv) == 3 and sys.argv[1] == "--repo":
+        sys.exit(start(Path(sys.argv[2]), Path(__file__)))
+    sys.exit(main())

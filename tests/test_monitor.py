@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
+import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -67,9 +70,159 @@ class Paths(unittest.TestCase):
         task = ET.parse(MONITOR.with_name("Amicable cooldown task.xml"))
         action = task.find("{*}Actions/{*}Exec")
         self.assertEqual(action.findtext("{*}Arguments"),
-                         r'-I -S -B "__WSL_REPO_UNC__\monitor\Amicable cooldown.py"')
+                         r'-I -S -B "__LOCALAPPDATA__\EinsteinTrial\Amicable cooldown fallback.py" '
+                         r'--repo "__WSL_REPO_UNC__\monitor\Amicable cooldown.py"')
         self.assertEqual(action.findtext("{*}WorkingDirectory"),
                          r"__LOCALAPPDATA__\EinsteinTrial")
+
+
+class Start(unittest.TestCase):
+    source = (
+        b"import _monitor_probe as probe\r\n"
+        b"probe.loaded()\r\n"
+        b"def main(once=False, on_ready=None):\r\n"
+        b"    probe.run(once, on_ready)\r\n"
+        b"    probe.poll()\r\n"
+    )
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.repo = Path(folder.name) / "repo.py"
+        self.fallback = Path(folder.name) / "local.py"
+        self.repo.write_bytes(self.source)
+        self.fallback.write_bytes(b"# previous monitor\n")
+        self.old = self.fallback.read_bytes()
+        self.monitor = load()
+        self.local = self.monitor["main"] = mock.Mock()
+        self.probe = mock.Mock()
+        modules = mock.patch.dict(sys.modules, _monitor_probe=self.probe)
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def start(self):
+        self.monitor["start"](self.repo, self.fallback)
+
+    def test_ready_saves_the_exact_bytes_that_ran(self):
+        def run(once, on_ready):
+            self.assertFalse(once)
+            self.assertEqual(self.fallback.read_bytes(), self.old)
+            self.repo.write_bytes(b"# changed after startup\n")
+            on_ready()
+            self.assertEqual(self.fallback.read_bytes(), self.source)
+
+        self.probe.run.side_effect = run
+        self.start()
+        self.probe.run.assert_called_once()
+        self.probe.poll.assert_called_once()
+        self.local.assert_not_called()
+
+    def test_no_refresh_before_ready(self):
+        self.start()
+        self.probe.run.assert_called_once_with(False, mock.ANY)
+        self.assertTrue(callable(self.probe.run.call_args.args[1]))
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+        self.local.assert_not_called()
+
+    def test_missing_repo_runs_local(self):
+        self.repo.unlink()
+        self.start()
+        self.local.assert_called_once()
+        self.probe.loaded.assert_not_called()
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+
+    def test_blocked_read_cannot_activate_repo_after_timeout(self):
+        entered, release = threading.Event(), threading.Event()
+        readers = []
+        read = Path.read_bytes
+
+        def blocked(path):
+            if path == self.repo:
+                readers.append(threading.current_thread())
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release reader")
+            return read(path)
+
+        self.monitor["REPO_TIMEOUT"] = 0.05
+        with mock.patch.object(Path, "read_bytes", blocked):
+            try:
+                self.start()
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(readers[0].daemon)
+                self.assertTrue(readers[0].is_alive())
+                self.local.assert_called_once()
+            finally:
+                release.set()
+                for reader in readers:
+                    if reader is not threading.current_thread():
+                        reader.join(2)
+                        self.assertFalse(reader.is_alive())
+
+        self.probe.loaded.assert_not_called()
+        self.local.assert_called_once()
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+
+    def test_failed_replace_preserves_local_and_monitor_keeps_polling(self):
+        def fail_replace(src, dst):
+            self.assertEqual(Path(dst), self.fallback)
+            self.assertNotEqual(Path(src), self.fallback)
+            self.assertEqual(Path(src).parent, self.fallback.parent)
+            self.assertEqual(Path(src).read_bytes(), self.source)
+            self.assertEqual(self.fallback.read_bytes(), self.old)
+            raise OSError("replacement failed")
+
+        self.probe.run.side_effect = lambda once, on_ready: on_ready()
+        with self.assertLogs(level="ERROR"), mock.patch.object(os, "replace", side_effect=fail_replace) as replace:
+            self.start()
+        replace.assert_called_once()
+        self.probe.poll.assert_called_once()
+        self.local.assert_not_called()
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+
+    def test_partial_write_keeps_previous_fallback(self):
+        make_temp = tempfile.NamedTemporaryFile
+
+        def short_write(**kwargs):
+            file = make_temp(**kwargs)
+            write = file.write
+            file.write = lambda data: write(data[:1])
+            return file
+
+        self.probe.run.side_effect = lambda once, on_ready: on_ready()
+        with self.assertLogs(level="ERROR"), mock.patch.object(tempfile, "NamedTemporaryFile", short_write):
+            self.start()
+        self.probe.poll.assert_called_once()
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+        self.assertCountEqual(self.repo.parent.iterdir(), [self.repo, self.fallback])
+
+    def test_bad_repo_syntax_runs_local(self):
+        self.repo.write_bytes(b"def main(")
+        self.start()
+        self.local.assert_called_once()
+        self.assertEqual(self.fallback.read_bytes(), self.old)
+
+    def test_ready_requires_both_temperatures_and_boinc(self):
+        for reading, status, ready in [
+            (OSError("missing memory sensor"), (False, False), False),
+            ((60, 65), OSError("BOINC unavailable"), False),
+            ((60, 65), (False, False), True),
+        ]:
+            with self.subTest(reading=reading, status=status):
+                monitor = load()
+                arc = mock.Mock()
+                arc.read.side_effect = [reading]
+                ct = mock.Mock()
+                ct.get_last_error.return_value = 0
+                monitor.update(
+                    ct=ct, logging=mock.Mock(), RotatingFileHandler=mock.Mock(),
+                    trial_root=lambda: self.fallback.parent,
+                    Arc=mock.Mock(return_value=arc), match_power_limit=mock.Mock(),
+                    reconcile=mock.Mock(side_effect=[status]),
+                )
+                on_ready = mock.Mock()
+                monitor["main"](once=True, on_ready=on_ready)
+                self.assertEqual(on_ready.call_count, int(ready))
 
 
 class Card:

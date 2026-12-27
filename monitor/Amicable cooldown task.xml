@@ -39,7 +39,7 @@
   <Actions Context="Author">
     <Exec>
       <Command>__LOCALAPPDATA__\Programs\Python\Python313\pythonw.exe</Command>
-      <Arguments>-I -S -B "__WSL_REPO_UNC__\monitor\Amicable cooldown.py"</Arguments>
+      <Arguments>-I -S -B "__LOCALAPPDATA__\EinsteinTrial\Amicable cooldown fallback.py" --repo "__WSL_REPO_UNC__\monitor\Amicable cooldown.py"</Arguments>
       <WorkingDirectory>__LOCALAPPDATA__\EinsteinTrial</WorkingDirectory>
     </Exec>
   </Actions>
