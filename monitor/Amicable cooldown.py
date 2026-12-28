@@ -1,7 +1,9 @@
 """Temperature guard and BOINC power limit for the Intel Arc A750."""
 
+from concurrent.futures import Future
 import ctypes as ct
 from ctypes import byref, c_uint32, c_void_p
+import inspect
 from logging.handlers import RotatingFileHandler
 import logging
 import math
@@ -10,12 +12,12 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
-HERE = Path(__file__).resolve()
-ROOT = HERE.parent
 PROJECT = "https://sech.me/boinc/Amicable/"
-OWNED = HERE.with_suffix(".paused")
+REPO_TIMEOUT = 10
 POLL_SECONDS = 5
 STOP_C = 85
 RESTART_C = 75
@@ -155,10 +157,18 @@ def refresh_memory_reading(rounds=4, size=32 * 1024 * 1024):
         cl.clReleaseContext(context)
 
 
+def trial_root():
+    local = Path(os.environ["LOCALAPPDATA"])
+    if not local.is_absolute():
+        raise ValueError("LOCALAPPDATA must be an absolute path")
+    return local / "EinsteinTrial"
+
+
 def boinc(*args):
+    root = trial_root()
     return subprocess.run(
-        [ROOT / "bin" / "boinccmd.exe", *args],
-        cwd=ROOT / "data", creationflags=subprocess.CREATE_NO_WINDOW,
+        [root / "bin" / "boinccmd.exe", *args],
+        cwd=root / "data", creationflags=subprocess.CREATE_NO_WINDOW,
         capture_output=True, timeout=5, check=True,
     ).stdout.decode("utf-8", errors="replace")
 
@@ -175,30 +185,34 @@ def suspended():
 
 
 def boinc_may_use_gpu():
-    """BOINC stops GPU work while the PC is in use, or when it is not running."""
+    """Return None when BOINC cannot confirm both CPU and GPU status."""
     # A full stop, such as "computer is in use", shows only under CPU status.
     # GPU status then still says "not suspended".
     try:
         lines = [line.strip() for line in boinc("--get_cc_status").splitlines()]
-        return all(lines[lines.index(name) + 1] == "not suspended"
-                   for name in ("CPU status", "GPU status"))
+        states = [lines[lines.index(name) + 1] for name in ("CPU status", "GPU status")]
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return False
+        return None
+    if any(s != "not suspended" and not s.startswith("suspended: ") for s in states):
+        return None
+    return all(s == "not suspended" for s in states)
 
 
 def match_power_limit(arc):
     current = arc.power_limit()
-    if boinc_may_use_gpu():
+    allowed = boinc_may_use_gpu()
+    if allowed:
         target = BOINC_LIMIT_MW
     elif current == BOINC_LIMIT_MW:
         target = STOCK_LIMIT_MW
     else:
-        return  # Leave any limit set in Intel's software alone.
+        return allowed is not None  # Leave any user-set limit alone.
     if current != target:
         confirmed = arc.power_limit(target)
         if confirmed != target:
             raise OSError(f"Power limit stayed at {confirmed} mW")
         logging.info("Power limit %d W -> %d W", current // 1000, target // 1000)
+    return allowed is not None
 
 
 def action(temps, paused, owned):
@@ -211,18 +225,19 @@ def action(temps, paused, owned):
 
 def reconcile(temps):
     paused = suspended()
-    owned = OWNED.exists()
+    marker = trial_root() / "Amicable cooldown.paused"
+    owned = marker.exists()
     if owned and not paused:
-        OWNED.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
         owned = False
     operation = action(temps, paused, owned)
     if operation:
         boinc("--project", PROJECT, operation)
         owned = operation == "suspend"
         if owned:
-            OWNED.touch()
+            marker.touch()
         else:
-            OWNED.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
         paused = suspended()
         if paused != owned:
             raise RuntimeError(f"Amicable did not confirm {operation}")
@@ -230,7 +245,59 @@ def reconcile(temps):
     return paused, owned
 
 
-def main(once=False):
+def save_fallback(path, source):
+    """Keep the previous local monitor until the new copy is durable."""
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            temp = Path(file.name)
+            if file.write(source) != len(source):
+                raise OSError("Incomplete fallback write")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+        temp = None
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def start(repo, fallback):
+    # Only the caller can activate the WSL copy. A late read has no effect.
+    result = Future()
+
+    def read_repo():
+        try:
+            result.set_result(repo.read_bytes())
+        except Exception as exc:
+            result.set_exception(exc)
+
+    try:
+        threading.Thread(target=read_repo, daemon=True).start()
+        source = result.result(timeout=REPO_TIMEOUT)
+        # A partial save can still define main but omit the Windows entry point.
+        if not source.rstrip().endswith(b"\n# End of monitor"):
+            raise ValueError("Incomplete monitor script")
+        # Execute the trusted snapshot without running its command-line entry
+        # point or letting traceback formatting reopen the network path.
+        namespace = {"__name__": "amicable_cooldown", "__file__": str(repo)}
+        exec(compile(source, "<WSL monitor>", "exec"), namespace)
+        run = namespace["main"]
+        inspect.signature(run).bind(on_ready=None)
+    except (Exception, SystemExit):
+        return main()
+
+    def refresh_fallback():
+        try:
+            save_fallback(fallback, source)
+            logging.info("Updated Windows fallback")
+        except OSError as exc:
+            logging.error("Could not update local fallback: %s", exc)
+
+    return run(on_ready=refresh_fallback)
+
+
+def main(once=False, on_ready=None):
     # Do not race an already running scheduled instance.
     kernel = ct.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = c_void_p
@@ -242,9 +309,14 @@ def main(once=False):
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(message)s",
-        handlers=[RotatingFileHandler(HERE.with_suffix(".log"), maxBytes=262144,
-                                      backupCount=1, encoding="utf-8")],
+        handlers=[RotatingFileHandler(
+            trial_root() / "Amicable cooldown.log", maxBytes=262144,
+            backupCount=1, encoding="utf-8")],
     )
+    if on_ready is not None:
+        logging.info("Using WSL monitor")
+    elif "--repo" in sys.argv:
+        logging.info("Using local fallback")
     arc = None
     paused = owned = False
     previous_error = previous_power_error = None
@@ -266,9 +338,10 @@ def main(once=False):
                 logging.info("Sensors recovered")
                 previous_error = None
 
+        power_verified = False
         if arc is not None:
             try:
-                match_power_limit(arc)
+                power_verified = match_power_limit(arc)
                 previous_power_error = None
             except Exception as exc:
                 if previous_power_error != str(exc):
@@ -293,6 +366,9 @@ def main(once=False):
                                  temps, paused, owned)
                     next_log = now + 300
                 next_check = now + 30
+                if power_verified and on_ready is not None:
+                    on_ready()
+                    on_ready = None
 
         # Refresh a memory reading that stays hot after the core has cooled.
         if not owned:
@@ -315,4 +391,10 @@ def main(once=False):
 
 
 if __name__ == "__main__":
-    sys.exit(main("--once" in sys.argv))
+    if "--once" in sys.argv:
+        sys.exit(main(once=True))
+    if len(sys.argv) == 3 and sys.argv[1] == "--repo":
+        sys.exit(start(Path(sys.argv[2]), Path(__file__)))
+    sys.exit(main())
+
+# End of monitor
